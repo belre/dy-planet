@@ -1,21 +1,29 @@
-# DynamoDB 2テーブル設計パターン：ControlPlane + DataPlane
+# DynamoDB、結局この2テーブルに落ち着いた
 
 <!--
-tags: DynamoDB, AWS, データベース設計, サーバーレス, Python
+tags: DynamoDB, AWS, データベース設計, サーバーレス, 個人開発
 -->
 
-## はじめに
+## これ、誰得？
 
-個人開発・スタートアップ規模のアプリで DynamoDB を使うとき、「テーブル設計どうすればいいか」で迷いがちです。
+この記事は「DynamoDBのテーブル設計、一度決めたら変えなくて済むようにしたい」という一心で整理したパターンの話です。
 
-- テーブルを用途ごとに分けると管理コストが増える
-- Single Table Design は柔軟だが、アクセスパターンを先に全部決め切る必要がある
-
-この記事では、どちらでもない **「2テーブル構成（ControlPlane + DataPlane）」** を紹介します。個人プロジェクトの株研究アプリを作る中で整理したパターンで、設定管理・イベントログ・チャット履歴・観測値記録がテーブル追加なしに全部入りました。
+使ってる人を見たことがないので誰得かは正直わかりません。でも「あの設計に戻りたくない」という気持ちは明確にあります。
 
 ---
 
-## 設計の考え方
+## 背景：よくある設計の問題
+
+DynamoDB の設計記事でよく見るのはこの2択です。
+
+- **Single Table Design**：テーブル1つにすべてを詰め込む。アクセスパターンを事前に全部決め切る必要があり、後から変えると全体に影響する
+- **テーブルを用途ごとに分ける**：直感的だが、テーブルが増えるほど管理コストとコストの把握が難しくなる
+
+どちらも「ある程度設計が固まってから決める」前提に見えます。でも実際は作りながら変わる。
+
+---
+
+## 2テーブルに分ける
 
 データを2種類に分けます。
 
@@ -24,33 +32,33 @@ tags: DynamoDB, AWS, データベース設計, サーバーレス, Python
 | **ControlPlane** | 変化が少なく、参照頻度が高い | ユーザー設定、マスターデータ、依存関係 |
 | **DataPlane** | 書き込み頻度が高く、時系列で参照する | 観測値、チャット履歴、タスクログ |
 
-この2つはアクセスパターンもコスト特性も違うので、分けるのが自然です。
+この2つはアクセスパターンもコスト特性も根本的に違います。分けた方が自然で、かつ**この2つ以上に増える理由がほとんどない**というのがポイントです。
 
 ---
 
 ## ControlPlaneTable
 
-構成データ・マスターデータ用のテーブルです。
+構成データ・マスターデータ用。
 
 | 属性 | 値 |
 |---|---|
 | PK | `resource_key`（例: `profile#user01`, `theme#01`） |
 | SK | `event_key`（例: `config#latest`, `version#2026-01-01T00:00:00Z`） |
 
-**ポイントは SK の使い分けです。**
+**SK の使い分けが肝です。**
 
 ```
-config#latest    → 常に上書き。最新版だけ残したいデータ
-version#<日時>  → 上書きしない。変更履歴を自動蓄積
+config#latest    → 上書き。最新版だけ残したいデータ
+version#<日時>  → 上書きしない。変更履歴が自動で蓄積される
 ```
 
-これだけで「最新版の取得」と「バージョン履歴」が同じテーブルに共存します。
+このSK設計だけで「最新版の取得」と「バージョン履歴」が同居します。将来ユーザー数が増えても、PK に `resource_key` の粒度を調整するだけで対応できます。
 
 ### GSI
 
 ```
-index_dependency_ancestor   … 依存関係の逆引き（related_event_key → resource_key）
-index_entity_search         … エンティティ単位のアクティビティ検索
+index_dependency_ancestor    … 依存関係の逆引き（related_event_key → resource_key）
+index_entity_search          … エンティティ単位のアクティビティ検索
 index_system_activity_search … リソース単位のアクティビティ検索
 ```
 
@@ -64,7 +72,7 @@ control.put_item(Item={
     "value": {"text": "個人投資家", "updatedAt": now},
 })
 
-# バージョン履歴として保存（上書きしない）
+# バージョン履歴として保存（タイムスタンプSKで上書きしない）
 control.put_item(Item={
     "resource_key": "profile#user01",
     "event_key":    f"version#{now}",
@@ -85,7 +93,7 @@ control.query(
 
 ## DataPlaneTable
 
-時系列・蓄積データ用のテーブルです。
+時系列・蓄積データ用。
 
 | 属性 | 値 |
 |---|---|
@@ -93,39 +101,50 @@ control.query(
 | SK | `data_type_indexed`（例: `value$0`） |
 | TTL | `ttl` 属性（Epoch秒）で自動削除 |
 
-**PK にシャードID（`$0`）を含めているのがポイントです。**  
-最初は `$0` 固定の「constant shard」で運用し、書き込みが増えたらシャード数を増やすだけでスケールできます。
+**PK にシャードID（`$0`）を含めています。**
+
+最初は `$0` 固定の constant shard で運用し、書き込みスループットがボトルネックになったらシャード数を増やすだけです。最初から最適化する必要がなく、増えてから対応できます。
+
+### ユーザー分離
+
+`publisher_resource_key` に `{リソース種別}#{userId}` を入れます。
+
+```
+observations#user01
+chat_sessions#user01
+observations#user02
+```
+
+これだけでテーブルを分けずにユーザーごとのデータが分離されます。ユーザーが増えても、テーブル設計を変える必要がありません。
 
 ### GSI
 
 ```
-index_publisher_resource_key        … 発行者単位の一覧（observations#user01 など）
-index_ancestor_event_key            … スレッド/セッション単位の集約
+index_publisher_resource_key         … 発行者単位の一覧
+index_ancestor_event_key             … スレッド/セッション単位の集約
 index_ancestor_event_key_as_timeline … 同上・時系列順
-index_unified_timeline              … イベント横断の時系列ビュー
+index_unified_timeline               … イベント横断の時系列ビュー
 ```
-
-`publisher_resource_key` に `{リソース種別}#{userId}` を入れることで、**テーブルを分けずにユーザー間のデータ分離**ができます。
 
 ### コード例（Python）
 
 ```python
 from decimal import Decimal
 
-# 観測値を記録（ユーザーごとに分離）
+# 観測値を記録
 data.put_item(Item={
     "event_key_sharded":      f"observation$0#{obs_id}",
     "data_type_indexed":      "value$0",
     "publisher_resource_key": f"observations#{user_id}",
     "timeline":               now,
     "value": {
-        "key":   "USDJPY",
-        "value": Decimal("149.3"),   # boto3はfloat非対応
+        "key":      "USDJPY",
+        "value":    Decimal("149.3"),   # boto3はfloat非対応
         "category": "forex",
     },
 })
 
-# ユーザーの観測値を新しい順に50件取得
+# ユーザーの観測値を新しい順に50件
 data.query(
     IndexName="index_publisher_resource_key",
     KeyConditionExpression=Key("publisher_resource_key").eq(f"observations#{user_id}"),
@@ -136,9 +155,9 @@ data.query(
 
 ---
 
-## value属性への格納
+## value属性にそのまま入れる
 
-ドメインオブジェクトは `value` 属性にそのまま入れます。
+ドメインオブジェクトは `value` 属性に JSON でそのまま格納します。
 
 ```python
 "value": {
@@ -150,31 +169,46 @@ data.query(
 }
 ```
 
-DynamoDB のスキーマ変更なしにドメインモデルを進化させられるのが利点です。フィールドを増やしても、過去データはそのまま残り、アプリ側で `None` チェックするだけで済みます。
+DynamoDB 側のスキーマ変更なしにドメインモデルを進化させられます。フィールドを追加しても過去データはそのまま残り、アプリ側で `None` チェックするだけです。
+
+RDS だとカラム追加のたびにマイグレーションが必要になるところを、DynamoDB のスキーマレスな特性を意図的に活かす形です。
 
 ---
 
-## 何が入るか
+## 実際に何が入ったか
 
-このパターンで以下がすべてカバーできました：
+個人の株研究アプリで使っていますが、以下がすべてこの2テーブルに収まっています。
 
-| データ | テーブル | キーパターン |
+| データ | テーブル | resource/publisher key |
 |---|---|---|
-| ユーザープロフィール | Control | `profile#userId` / `config#latest` |
-| テーマ定義・設定 | Control | `theme#id` / `config#latest` |
-| ポートフォリオ | Control | `portfolio#userId` / `config#latest` |
-| ウォッチリスト | Control | `watchlist#userId` / `config#latest` |
-| 観測値 | Data | `observation$0#id` / `value$0` |
-| チャットセッション | Data | `chat_session$0#id` / `value$0` |
-| チャットメッセージ | Data | `chat_message$0#id` / `value$0` |
+| ユーザープロフィール | Control | `profile#userId` |
+| テーマ定義・設定 | Control | `theme#id` |
+| ポートフォリオ | Control | `portfolio#userId` |
+| ウォッチリスト | Control | `watchlist#userId` |
+| 観測値 | Data | `observations#userId` |
+| チャットセッション | Data | `chat_sessions#userId` |
+| チャットメッセージ | Data | `chat_session#sessionId` |
 
-テーブル数：**2つだけ**。
+テーブルは2つのまま増えていません。新しいデータ種別が出てきたとき、どちらに入れるかを考えるだけで設計が進みます。
+
+---
+
+## 作り直しが起きにくい理由
+
+この設計が「ずっと使える」と感じる理由を整理すると：
+
+- **SK設計（config / version）** はデータの追加でも壊れない
+- **publisher_resource_key** はユーザーが増えてもテーブルを変えなくていい
+- **シャードID** はボトルネックになってから増やせばいい
+- **value属性** がドメインモデルの変化を吸収する
+
+どれも「今は小さいから妥協した設計」ではなく、**規模が変わっても同じパターンで書ける**ことを意図しています。
 
 ---
 
 ## デプロイ
 
-CloudFormation で管理しています。`Prefix` パラメータでテーブル名を環境ごとに分けられます。
+CloudFormation で管理しています。`Prefix` パラメータで環境ごとにテーブル名を分けられます。
 
 ```bash
 aws cloudformation deploy \
@@ -184,40 +218,30 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_IAM
 ```
 
-`DeletionPolicy: Retain` でスタック削除時のデータ消失も防止しています。
+テーブル名・ARN は Outputs としてエクスポートされ、アプリ側スタックから `Fn::ImportValue` で参照できます。`DeletionPolicy: Retain` でスタック削除時のデータ消失も防止しています。
 
 ---
 
 ## ローカル開発（LocalStack）
 
 ```bash
-# LocalStack 起動
 docker compose up -d localstack
-
-# テーブル作成
 bash scripts/init-local.sh
 
-# Python サンプル実行
 AWS_ENDPOINT_URL=http://localhost:4566 python python/example.py
+AWS_ENDPOINT_URL=http://localhost:4566 npx tsx typescript/example.ts
 ```
 
 ---
 
-## まとめ
+## おわりに
 
-| 観点 | この設計 |
-|---|---|
-| テーブル数 | 2つ固定 |
-| アクセスパターン設計 | ControlPlane: SKの使い分け / DataPlane: GSI |
-| ユーザー分離 | publisher_resource_key に userId を含める |
-| スケール | シャードID（`$0`）を増やすだけ |
-| ドメインモデルの変化 | value属性が吸収する |
-| コスト | PAY_PER_REQUEST（個人・スタートアップ向け） |
+この設計に名前があるのかどうか知りません。調べても似たような記事を見つけられなかったので書きました。
 
-「テーブルを増やさずに済む」より「**何を追加しても同じパターンで書ける**」のが一番の価値だと感じています。新しいデータ種別が出てきたとき、`publisher_resource_key` と `timeline` だけ意識すれば DataPlane に収まります。
+「これで設計されたらずっと使えるんじゃないか」という感覚は今のところあります。少なくとも自分は作り直す理由が見つかっていません。
 
 テーブル定義・CloudFormation・Python/TypeScript の使用例は [dy-planet](https://github.com/neopossam/dy-planet) にまとめています。
 
 ---
 
-*この記事は個人プロジェクトの実装から整理したパターンです。大規模なマルチテナント・高頻度書き込みが求められる場合はシャード設計の見直しが必要になります。*
+*大規模なマルチテナント・超高頻度書き込みが求められる場合はシャード設計の見直しが必要になります。*
