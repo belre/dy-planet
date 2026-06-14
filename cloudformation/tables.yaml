@@ -1,0 +1,142 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: dy-planet DynamoDB tables (ControlPlane + DataPlane)
+
+Parameters:
+  Prefix:
+    Type: String
+    Description: Resource name prefix (e.g. my-app)
+
+Resources:
+
+  # ================================================================
+  # ControlPlaneTable
+  #
+  # 構成データ・マスターデータ用テーブル。
+  # イベント駆動設計におけるコントロールプレーン（設定・状態・依存関係）を保持する。
+  #
+  # PK: resource_key  (リソース種別#ID  例: theme#01, profile#user01)
+  # SK: event_key     (イベント種別#ID  例: config#latest, version#2026-01-01T00:00:00Z)
+  #
+  # GSI:
+  #   index_dependency_ancestor      依存関係の逆引き（related_event_key → resource_key）
+  #   index_entity_search     エンティティ単位のアクティビティ検索（entity_key × 時刻+状態）
+  #   index_system_activity_search   リソース単位のアクティビティ検索（resource_key × 時刻+状態）
+  # ================================================================
+  ControlPlaneTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-control-plane'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - { AttributeName: resource_key,                        AttributeType: S }
+        - { AttributeName: event_key,                           AttributeType: S }
+        - { AttributeName: related_event_key,                   AttributeType: S }
+        - { AttributeName: entity_key,                          AttributeType: S }
+        - { AttributeName: event_tag_and_status_as_created_at,  AttributeType: S }
+      KeySchema:
+        - { AttributeName: resource_key, KeyType: HASH }
+        - { AttributeName: event_key,    KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: index_dependency_ancestor
+          KeySchema:
+            - { AttributeName: related_event_key, KeyType: HASH }
+            - { AttributeName: resource_key,      KeyType: RANGE }
+          Projection: { ProjectionType: INCLUDE, NonKeyAttributes: [value] }
+        - IndexName: index_entity_search
+          KeySchema:
+            - { AttributeName: entity_key,                         KeyType: HASH }
+            - { AttributeName: event_tag_and_status_as_created_at, KeyType: RANGE }
+          Projection: { ProjectionType: INCLUDE, NonKeyAttributes: [value] }
+        - IndexName: index_system_activity_search
+          KeySchema:
+            - { AttributeName: resource_key,                       KeyType: HASH }
+            - { AttributeName: event_tag_and_status_as_created_at, KeyType: RANGE }
+          Projection: { ProjectionType: INCLUDE, NonKeyAttributes: [value] }
+
+  # ================================================================
+  # DataPlaneTable
+  #
+  # 時系列・蓄積データ用テーブル。
+  # イベント駆動設計におけるデータプレーン（観測値・ログ・チャット履歴等）を保持する。
+  #
+  # PK: event_key_sharded   (シャード付きイベントキー  例: observation$0#obs_20260601_abc12345)
+  # SK: data_type_indexed   (データ型+インデックス番号  例: value$0)
+  #
+  # シャードIDは現時点で constant shard ($0 固定)。
+  # 書き込みが増えた場合は $1, $2 ... とシャード数を増やして対応する。
+  #
+  # GSI:
+  #   index_publisher_resource_key      発行者リソース単位の一覧取得（publisher_resource_key × event_key）
+  #   index_ancestor_event_key          祖先イベント単位の集約（ancestor_event_key × data_type_indexed）
+  #   index_ancestor_event_key_as_timeline  同上・時系列順（ancestor_event_key × timeline）
+  #   index_unified_timeline            イベント横断の時系列ビュー（event_key × timeline）
+  #
+  # TTL: ttl 属性（Epoch秒）で自動削除。データ種別ごとに保持期間を設定する。
+  # ================================================================
+  DataPlaneTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    Properties:
+      TableName: !Sub '${Prefix}-data-plane'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - { AttributeName: event_key_sharded,    AttributeType: S }
+        - { AttributeName: data_type_indexed,    AttributeType: S }
+        - { AttributeName: publisher_resource_key, AttributeType: S }
+        - { AttributeName: event_key,            AttributeType: S }
+        - { AttributeName: ancestor_event_key,   AttributeType: S }
+        - { AttributeName: timeline,             AttributeType: S }
+      KeySchema:
+        - { AttributeName: event_key_sharded,  KeyType: HASH }
+        - { AttributeName: data_type_indexed,  KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: index_publisher_resource_key
+          KeySchema:
+            - { AttributeName: publisher_resource_key, KeyType: HASH }
+            - { AttributeName: event_key,              KeyType: RANGE }
+          Projection: { ProjectionType: INCLUDE, NonKeyAttributes: [value] }
+        - IndexName: index_ancestor_event_key
+          KeySchema:
+            - { AttributeName: ancestor_event_key, KeyType: HASH }
+            - { AttributeName: data_type_indexed,  KeyType: RANGE }
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [value, sender_resource_key]
+        - IndexName: index_ancestor_event_key_as_timeline
+          KeySchema:
+            - { AttributeName: ancestor_event_key, KeyType: HASH }
+            - { AttributeName: timeline,           KeyType: RANGE }
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [value, sender_resource_key]
+        - IndexName: index_unified_timeline
+          KeySchema:
+            - { AttributeName: event_key, KeyType: HASH }
+            - { AttributeName: timeline,  KeyType: RANGE }
+          Projection: { ProjectionType: KEYS_ONLY }
+
+Outputs:
+  ControlPlaneTableName:
+    Value: !Ref ControlPlaneTable
+    Export:
+      Name: !Sub '${Prefix}-control-plane-table-name'
+  ControlPlaneTableArn:
+    Value: !GetAtt ControlPlaneTable.Arn
+    Export:
+      Name: !Sub '${Prefix}-control-plane-table-arn'
+  DataPlaneTableName:
+    Value: !Ref DataPlaneTable
+    Export:
+      Name: !Sub '${Prefix}-data-plane-table-name'
+  DataPlaneTableArn:
+    Value: !GetAtt DataPlaneTable.Arn
+    Export:
+      Name: !Sub '${Prefix}-data-plane-table-arn'
